@@ -17,6 +17,9 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
 /**
  * Фоновый сервис управления задним светодиодом (без root):
  * постоянный свет, стробоскоп, SOS и азбука Морзе через стандартный Camera API.
@@ -47,13 +50,15 @@ public final class TorchService extends Service {
     private static final String A_SOS = "sos";
     private static final String A_MORSE = "morse";
 
-    private static TorchService instance;
+    private static volatile TorchService instance;
     static Listener listener;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private HandlerThread hwThread;
     private Handler hw;
     private PowerManager.WakeLock wake;
+    private volatile boolean stopping;
+    private volatile int lastStartId;
 
     private Camera camera;
     private CameraManager camMgr;
@@ -74,7 +79,7 @@ public final class TorchService extends Service {
 
     private Morse.Plan plan;
     private int stepIdx;
-    private int runGen;
+    private volatile int runGen;
 
     static TorchService get() {
         return instance;
@@ -141,6 +146,7 @@ public final class TorchService extends Service {
 
     @Override
     public int onStartCommand(Intent i, int flags, int id) {
+        lastStartId = id;
         String a = i != null ? i.getAction() : null;
         if (A_STOP.equals(a)) {
             stopWork(null);
@@ -174,7 +180,7 @@ public final class TorchService extends Service {
             currentText = p.text;
             beginMorse(p, MODE_MORSE);
         } else if (mode == MODE_OFF) {
-            stopSelf();
+            stopSelfResult(id);
         }
         return START_NOT_STICKY;
     }
@@ -190,9 +196,10 @@ public final class TorchService extends Service {
         hw.post(new Runnable() {
             @Override
             public void run() {
-                if (gen != runGen) return;
+                if (stopping || gen != runGen) return;
                 stopTone();
                 String err = setHardwareLed(true);
+                if (stopping) return;
                 if (err != null) {
                     stopWork(err);
                     return;
@@ -216,9 +223,10 @@ public final class TorchService extends Service {
 
             @Override
             public void run() {
-                if (gen != runGen || mode != MODE_STROBE) return;
+                if (stopping || gen != runGen || mode != MODE_STROBE) return;
                 stopTone();
                 String err = setHardwareLed(nextOn);
+                if (stopping) return;
                 if (err != null) {
                     stopWork(err);
                     return;
@@ -245,7 +253,7 @@ public final class TorchService extends Service {
         hw.post(new Runnable() {
             @Override
             public void run() {
-                if (gen != runGen || mode != targetMode) return;
+                if (stopping || gen != runGen || mode != targetMode) return;
                 if (plan == null || plan.steps.length == 0) {
                     stopWork(null);
                     return;
@@ -257,6 +265,7 @@ public final class TorchService extends Service {
                     }
                     stepIdx = 0;
                     applyOutput(false);
+                    if (stopping) return;
                     lampOn = false;
                     activeChar = -1;
                     activeSym = -1;
@@ -267,6 +276,7 @@ public final class TorchService extends Service {
                 }
                 Morse.Step st = plan.steps[stepIdx++];
                 String err = applyOutput(st.on);
+                if (stopping) return;
                 if (err != null) {
                     stopWork(err);
                     return;
@@ -292,6 +302,7 @@ public final class TorchService extends Service {
     }
 
     private void stopWork(final String error) {
+        if (stopping) return;
         ++runGen;
         mode = MODE_OFF;
         lampOn = false;
@@ -313,7 +324,7 @@ public final class TorchService extends Service {
         if (wake != null && wake.isHeld()) wake.release();
         stopForeground(true);
         notifyListener(error);
-        stopSelf();
+        stopSelfResult(lastStartId);
     }
 
     private void ensureForeground(String subtitle) {
@@ -368,6 +379,7 @@ public final class TorchService extends Service {
     }
 
     private String setHardwareLed(boolean on) {
+        if (stopping) return null;
         if (on == camLedOn && (camera != null || useCam2)) return null;
         if (!useCam2) {
             if (camera == null && on) {
@@ -378,13 +390,25 @@ public final class TorchService extends Service {
                     camera = null;
                     useCam2 = true;
                 }
+                if (stopping) {
+                    releaseCamera();
+                    return null;
+                }
             }
             if (camera != null) {
                 try {
                     Camera.Parameters p = camera.getParameters();
+                    if (stopping) {
+                        releaseCamera();
+                        return null;
+                    }
                     p.setFlashMode(on ? Camera.Parameters.FLASH_MODE_TORCH
                             : Camera.Parameters.FLASH_MODE_OFF);
                     camera.setParameters(p);
+                    if (stopping) {
+                        releaseCamera();
+                        return null;
+                    }
                     camLedOn = on;
                     return null;
                 } catch (Exception e) {
@@ -398,6 +422,10 @@ public final class TorchService extends Service {
             try {
                 camMgr.setTorchMode(cam2Id, on);
                 camLedOn = on;
+                if (stopping) {
+                    releaseCamera();
+                    return null;
+                }
                 return null;
             } catch (Exception e) {
                 Log.e(TAG, "Camera2 setTorchMode failed: " + e);
@@ -412,11 +440,9 @@ public final class TorchService extends Service {
     private void releaseCamera() {
         if (camera != null) {
             try {
-                if (camLedOn) {
-                    Camera.Parameters p = camera.getParameters();
-                    p.setFlashMode(Camera.Parameters.FLASH_MODE_OFF);
-                    camera.setParameters(p);
-                }
+                Camera.Parameters p = camera.getParameters();
+                p.setFlashMode(Camera.Parameters.FLASH_MODE_OFF);
+                camera.setParameters(p);
             } catch (Exception ignored) {
             }
             try {
@@ -436,9 +462,17 @@ public final class TorchService extends Service {
     }
 
     private void startTone() {
+        if (stopping) return;
         try {
-            if (tone == null) tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 60);
+            if (tone == null) {
+                tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 60);
+                if (stopping) {
+                    releaseTone();
+                    return;
+                }
+            }
             tone.startTone(ToneGenerator.TONE_SUP_DIAL);
+            if (stopping) stopTone();
         } catch (Exception ignored) {
         }
     }
@@ -468,15 +502,39 @@ public final class TorchService extends Service {
 
     @Override
     public void onDestroy() {
+        stopping = true;
         ++runGen;
         mode = MODE_OFF;
-        if (hw != null) hw.removeCallbacksAndMessages(null);
-        stopTone();
-        releaseTone();
-        releaseCamera();
+        lampOn = false;
+        activeChar = -1;
+        activeSym = -1;
+        if (hw != null) {
+            hw.removeCallbacksAndMessages(null);
+            final CountDownLatch released = new CountDownLatch(1);
+            boolean posted = hw.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        stopTone();
+                        releaseTone();
+                        releaseCamera();
+                    } finally {
+                        released.countDown();
+                    }
+                }
+            });
+            if (!posted) released.countDown();
+            try {
+                if (!released.await(2, TimeUnit.SECONDS)) {
+                    Log.w(TAG, "onDestroy: hw release timeout");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         if (wake != null && wake.isHeld()) wake.release();
         if (hwThread != null) hwThread.quitSafely();
-        instance = null;
+        if (instance == this) instance = null;
         super.onDestroy();
     }
 
